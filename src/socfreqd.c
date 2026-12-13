@@ -424,8 +424,13 @@ static long read_num_live(const char *path) {
  * 抬高自己的请求不可能越过厂商/温控更低的请求——内核始终取 min。 */
 #define MTK_FREQ_REQ "/proc/mtk_freq_qos/freq_req"
 #define UREQ_CPUS 32
-static long g_ureq_val[UREQ_CPUS];  /* 下标 = policy 首 CPU；0 = 没看到 */
+static long g_ureq_val[UREQ_CPUS];  /* 下标 = 表里 Policy 行的 CPU；0 = 没看到 */
+static char g_ureq_seen[UREQ_CPUS]; /* 这个 CPU 的 Policy 段出现过 */
+static int g_ureq_table;            /* 本轮读到了表 */
 static long g_ureq_at = -100000;
+/* policyN 的 related_cpus 位图（开机后不变），表里的 CPU 是 policy->cpu，
+   管理核离线时会换成同簇别的核，按簇内任一核匹配。 */
+static unsigned g_ureq_rel[UREQ_CPUS];
 
 static void ureq_invalidate(void) { g_ureq_at = -100000; }
 
@@ -434,14 +439,18 @@ static void ureq_refresh(void) {
   if (now - g_ureq_at < 50) return;
   g_ureq_at = now;
   memset(g_ureq_val, 0, sizeof g_ureq_val);
+  memset(g_ureq_seen, 0, sizeof g_ureq_seen);
+  g_ureq_table = 0;
   FILE *f = fopen(MTK_FREQ_REQ, "r");
   if (!f) return;
+  g_ureq_table = 1;
   char line[512];
   int cpu = -1, inmax = 0;
   while (fgets(line, sizeof line, f)) {
     if (strstr(line, "Policy:")) {
       const char *c = strstr(line, "CPU:");
       cpu = c ? atoi(c + 4) : -1;
+      if (cpu >= 0 && cpu < UREQ_CPUS) g_ureq_seen[cpu] = 1;
       inmax = 0;
       continue;
     }
@@ -467,9 +476,33 @@ static long read_num(const char *path) {
   int cpu = atoi(pp + 7);
   if (cpu < 0 || cpu >= UREQ_CPUS) return raw;
   ureq_refresh();
-  long v = g_ureq_val[cpu];
-  if (v <= 0) return raw;
-  if (v >= 2147483647L) {  /* 默认请求（S32_MAX）= 不设限：按硬件最高报 */
+  if (!g_ureq_table) return raw;
+  if (!g_ureq_rel[cpu]) {
+    char rp[320], rb[128];
+    snprintf(rp, sizeof rp, "%.*s/related_cpus", (int)(l - tl), path);
+    unsigned m = 1u << cpu;
+    if (!read_file(rp, rb, sizeof rb)) {
+      char *save = NULL;
+      for (char *t = strtok_r(rb, " \t\n", &save); t; t = strtok_r(NULL, " \t\n", &save)) {
+        int c = atoi(t);
+        if (c >= 0 && c < UREQ_CPUS) m |= 1u << c;
+      }
+    }
+    g_ureq_rel[cpu] = m;
+  }
+  long v = 0;
+  int seen = 0;
+  for (int c = 0; c < UREQ_CPUS; c++) {
+    if (!(g_ureq_rel[cpu] & (1u << c))) continue;
+    if (g_ureq_seen[c]) seen = 1;
+    if (g_ureq_val[c] > 0) { v = g_ureq_val[c]; break; }
+  }
+  if (v <= 0 && !seen) return raw;   /* 表里没有这个簇：退回原始读数 */
+  /* 簇在表里、却没有 store_scaling_max_freq 那一行 = 开机后这条用户态请求
+     从没被写过，仍是默认的 S32_MAX（不设限）。不能退回生效值：那是 ColorOS
+     此刻的场景帽，首次接管会把它当成"原始上限"记进账本，之后每次交权都把
+     它写回自己的请求，整个开机周期的上限只降不升。 */
+  if (v <= 0 || v >= 2147483647L) {  /* 默认请求 = 不设限：按硬件最高报 */
     char hp[320];
     snprintf(hp, sizeof hp, "%.*s/cpuinfo_max_freq", (int)(l - tl), path);
     long hw = read_num_live(hp);
@@ -1160,7 +1193,10 @@ static int cpu_cap_write(struct policy *p, const char *path, long current, long 
   if (!owned && cap_restore_pending(path)) return -1;
   want = cpu_cap_limit_raise(p, current, want);
   if (current <= 0 || current == want || (!owned && current < want)) return 0;
-  if (cap_apply_tracked(path, owned ? p->max_before : current, current, want, 1)) return -1;
+  /* Yu: 交还值一律记硬件最高。自己的请求抬到最高也越不过厂商/温控更低的
+     请求（内核取 min），记"接管前读数"反而会把某一刻的低帽永久写回。 */
+  long before = p->hw_max > 0 ? p->hw_max : (owned ? p->max_before : current);
+  if (cap_apply_tracked(path, before, current, want, 1)) return -1;
   long got = read_num(path);
   p->last_cap = want;
   p->last_got = got;
@@ -1168,7 +1204,7 @@ static int cpu_cap_write(struct policy *p, const char *path, long current, long 
     cpu_cap_observe(p, got);
     return -1;
   }
-  if (!cpu_cap_owned(p, current)) p->max_before = current;
+  if (!cpu_cap_owned(p, current)) p->max_before = before;
   p->max_owned = p->last_seen_max = got;
   return 1;
 }
@@ -1219,6 +1255,7 @@ static void vmax_save(const char *name, long v) {
 
 /* 观测到一次 scaling_max_freq：只往上抬，不往下改。 */
 static void vendor_max_observe(struct policy *p, long cur) {
+  if (p->hw_max > 0) return;   /* Yu: 读回是自己的请求，不是厂商信号；直接用硬件最高 */
   if (cur <= 0) return;
   if (p->hw_max > 0 && cur > p->hw_max) cur = p->hw_max;
   if (cur <= p->vendor_max) return;
@@ -1228,6 +1265,10 @@ static void vendor_max_observe(struct policy *p, long cur) {
 }
 
 static void policy_vendor_max_init(struct policy *p) {
+  /* Yu: 厂商的更低上限由内核 freq_qos 取 min 自动生效，百分比只按硬件算。
+     旧逻辑从读回里学"厂商上限"，读回又是自己上一轮的请求，会把旧封顶
+     永久记成天花板（写进 run/vendor_max，跨重启）。 */
+  if (p->hw_max > 0) { p->vendor_max = p->hw_max; return; }
   char path[256];
   snprintf(path, sizeof path, "%s/scaling_max_freq", p->dir);
   long v = 0;
@@ -2256,6 +2297,10 @@ static int lrn_alpha_now(int *out_raw, int *out_conf, int *out_bucket) {
 /* 最近一拍的充电/温度/电量，给 alpha 偏移用（fsm_caps_of 没有 adapt 参数） */
 static int g_chg_cache, g_temp_c_cache, g_batt_cache, g_fsm_cache;
 
+static int g_lrn_chg_override = -1;  /* 插拔电结算时按"变化前"的充电态定信任 */
+static int g_alpha_applied = -100000; /* assign_pct 上次按哪个 alpha 算的封顶 */
+static int g_lrn_ok;                  /* smart_tick 这一拍是否允许学习（主循环给） */
+
 static int fsm_alpha_eff(void) {
   int a = cfg.fsm_learn ? lrn_alpha_now(NULL, NULL, NULL) : cfg.fsm_alpha;
   if (cfg.charge_saver && g_chg_cache) a += 100;          /* 充电也往省电推 */
@@ -2297,7 +2342,8 @@ static void lrn_sess_begin(void) {
   struct adapt ad;
   adapt_snapshot(&ad);
   g_ls.batt_start = ad.capacity;
-  g_ls.td_max = (g_fsm_skin > 0) ? g_fsm_skin : (ad.temp_m > 0 ? ad.temp_m / 1000 : -1);
+  /* Yu: 和 lrn_sess_tick 同一把尺（决策温 = 皮肤温 + 13），阈值都按这把尺定 */
+  g_ls.td_max = thermal_decision(ad.temp_m > 0 ? ad.temp_m / 1000 : -1, g_fsm_skin);
   g_ls.skin_max = g_fsm_skin > 0 ? g_fsm_skin : -1;
   time_t now = time(NULL);
   struct tm tmv;
@@ -2341,7 +2387,7 @@ static void lrn_sess_commit(void) {
   long dur = now - g_ls.start_sec;
   struct adapt ad;
   adapt_snapshot(&ad);
-  int charging = ad.charging ? 1 : 0;
+  int charging = g_lrn_chg_override >= 0 ? g_lrn_chg_override : (ad.charging ? 1 : 0);
   int dp = lrn_dp_of(g_ls.bucket);
   g_ls.charged = charging;
 
@@ -2372,7 +2418,9 @@ static void lrn_sess_commit(void) {
                ((drain_rate >= cfg.drain_high) || (avg_ma >= LRN_DRAIN_MA));
   int heavy_pct = g_ls.ticks > 0 ? g_ls.heavy_ticks * 100 / g_ls.ticks : 0;
   int sustained = heavy_pct >= 50;
-  int clean = (g_ls.td_max >= 0 && g_ls.td_max < LRN_COOL_TEMP && trust == LRN_TW_CLEAN);
+  /* Yu: 凉快会话不论信任级别都给回拉信号。原来只认 CLEAN，而夜间/凌晨桶
+     永远到不了 CLEAN，这些桶只能往省电（压低封顶）一个方向走。 */
+  int clean = (g_ls.td_max >= 0 && g_ls.td_max < LRN_COOL_TEMP && g_ls.ticks >= 5);
 
   /* 皮肤温低于 40℃ 时热否决推力减半。 */
   int therm_w = (g_ls.skin_max > 0 && g_ls.skin_max < 40) ? 50 : 100;
@@ -2417,6 +2465,9 @@ static void lrn_sess_commit(void) {
 
   int before = g_lrn.alpha[bk];
   g_lrn.alpha[bk] = before + move + rew;
+  /* Yu: 原始值不钳会越过 1000 积成"暗债"，之后要先还完才会放开 */
+  if (g_lrn.alpha[bk] < 0) g_lrn.alpha[bk] = 0;
+  if (g_lrn.alpha[bk] > 1000) g_lrn.alpha[bk] = 1000;
   lrn_save();
 
   log("智能学习：桶%d alpha %d→%d（dt=%d lr=%d 探索=%d 奖励=%d 均流=%dmA "
@@ -2668,6 +2719,7 @@ static void smart_on_leave_screen_off(void) {
 static void smart_on_strategy_edge(int prev, int now) {
   (void)prev;
   smart_reset_idle();
+  g_ls.active = 0;   /* Yu: 不续上几天前没结算的会话（桶和起始电量都过期了） */
   if (now == 1) {
     /* 重置到浅空闲，不通过预热跳档。 */
     g_sm.fsm = SMART_LIGHT_IDLE;
@@ -3134,8 +3186,12 @@ static int smart_tick(int app_switch, int game_hint) {
     adapt_snapshot(&a);
     int chg = a.charging ? 1 : 0;
     if (cfg.strategy == 1 && chg != g_fsm_chg && g_ls.active) {
-      lrn_sess_commit();      /* 插拔电是一个会话边界 */
-      lrn_sess_begin();
+      /* 插拔电是一个会话边界。按变化前的充电态结算：插电那一刻结算的是
+         放电会话，不能因为"现在在充电"整段判脏；拔电那一刻结算的是充电
+         会话，必须判脏。下一段由下面的学习入口重新开。 */
+      g_lrn_chg_override = g_fsm_chg > 0 ? 1 : 0;
+      lrn_sess_commit();
+      g_lrn_chg_override = -1;
     }
     g_fsm_chg = chg;
   }
@@ -3167,14 +3223,27 @@ static int smart_tick(int app_switch, int game_hint) {
   g_fsm_psi = psi_cpu_pct();
   g_fsm_adpf = cfg.fsm_adpf_hi > 0 || cfg.fsm_joint ? adpf_headroom() : -1;
   night_tick(!g_screen_off, (long)time(NULL));
-  if (!g_screen_off) {
+  if (!g_screen_off && g_lrn_ok) {
     if (!g_ls.active) lrn_sess_begin();
-    int td = temp;
+    /* Yu: 学习阈值是决策温尺度；smart_thermal_c 在结温 ≥80 时直接给结温，
+       一个 2 秒的结温尖峰就算"极热 + 热否决"，学习只会往省电推。 */
+    int td = thermal_decision(junction, g_fsm_skin);
     lrn_sess_tick(td, g_fsm_skin, g_fsm_cur_ma, g_sm.fsm >= SMART_HEAVY);
+  } else if (!g_screen_off && g_ls.active) {
+    /* 交权（满血/开机窗口）或应用专属档位期间的数据不属于智能封顶：先把
+       之前那段结算掉，这段不计。 */
+    lrn_sess_commit();
   }
   int changed = smart_tick_ex(cpu, g_fsm_gpu, temp, !g_screen_off,
                               app_switch, below, g_cat_idx >= 0);
-  return changed || old_prime != g_prime_state;
+  /* Yu: alpha 覆盖层（热否决/升温斜率/低电/夜间/内存压力）变了也要重算，
+     否则封顶停在上次换态那一刻的 alpha 上，热一下就一直低着。 */
+  int alpha_moved = 0;
+  if (g_alpha_applied > -100000) {
+    int an = fsm_alpha_eff();
+    alpha_moved = an - g_alpha_applied >= 25 || g_alpha_applied - an >= 25;
+  }
+  return changed || old_prime != g_prime_state || alpha_moved;
 }
 
 /* 按簇阶梯分档：最高档 big，次高 mid2，中间 mid，最低 little */
@@ -3206,6 +3275,7 @@ static int eff_pct(int base, int per_app) {
 }
 
 static void assign_pct(struct policy *p, int n) {
+  if (cfg.strategy == 1) g_alpha_applied = fsm_alpha_eff();
   long ladder[MAX_POLICY];
   int m = build_ladder(p, n, ladder);
   g_ladder_m = m;
@@ -3755,6 +3825,12 @@ static void gpu_release_node(const char *path, typeof(g_gpu.max_owner) *owner) {
 static void write_gpu(long want_hz) {
   if (g_gpu.mtk) {
     int idx = gpu_pwr_for(want_hz), cur, fl;
+    /* Yu: 没接管却还有快照 = 上次的封顶还挂在表里（启动还原失败等）。
+       先还原；还原不了就别接管，否则会把那个封顶记成"原值"并覆盖真快照。 */
+    if (!g_gpu.mtk_dirty && !access(MTK_GPU_SNAP, F_OK)) {
+      mtk_restore_snapshot();
+      if (!access(MTK_GPU_SNAP, F_OK)) return;
+    }
     if (idx < 0 || !mtk_read_row(g_gpu.mtk_layer, &cur, &fl)) return;
     if (g_gpu.mtk_dirty && (cur != g_gpu.mtk_written_ceiling || fl != g_gpu.mtk_written_floor)) {
       g_gpu.mtk_dirty = 0;
@@ -3771,16 +3847,14 @@ static void write_gpu(long want_hz) {
     }
     if (mtk_save_snapshot(idx, want_floor, cur, fl)) return;
     int got, floor;
-    if (mtk_write_row(g_gpu.mtk_layer, idx, want_floor) ||
-        !mtk_read_row(g_gpu.mtk_layer, &got, &floor)) return;
-    if (got == idx && floor == want_floor) {
-      g_gpu.mtk_written_ceiling = got;
-      g_gpu.mtk_written_floor = floor;
-      g_gpu.mtk_dirty = 1;
-    } else if (got != cur || floor != fl) {
-      g_gpu.mtk_dirty = 0;
-      unlink(MTK_GPU_SNAP);
-    }
+    if (mtk_write_row(g_gpu.mtk_layer, idx, want_floor)) return;
+    /* Yu: 写成功后无论读回如何都记为已接管（读不到按写入值记），快照保留：
+       原来读回失败/不符时直接放弃所有权甚至删快照，模块写下的封顶留在表里，
+       之后既抬不回去（!dirty && cur > idx），交权和卸载也还原不了。 */
+    if (!mtk_read_row(g_gpu.mtk_layer, &got, &floor)) { got = idx; floor = want_floor; }
+    g_gpu.mtk_written_ceiling = got;
+    g_gpu.mtk_written_floor = floor;
+    g_gpu.mtk_dirty = 1;
     return;
   }
   if (g_gpu.max_node[0]) {
@@ -6962,7 +7036,9 @@ static long gpu_target_for(int base_pct, int delta) {
 
 static long gpu_target(void) {
   int base = g_app_gpu > 0 ? g_app_gpu : cfg.gpu_pct;
-  if (!g_screen_off && g_cat_gpu_cur > 0) base = g_cat_gpu_cur;
+  /* Yu: 分类 GPU 和 CPU 分类同一口径：只收紧，且不盖应用专属 GPU */
+  if (g_app_gpu <= 0 && !g_screen_off && g_cat_gpu_cur > 0 && g_cat_gpu_cur < base)
+    base = g_cat_gpu_cur;
   if (cfg.strategy == 1) {
     int cap = cfg.fsm_gpu[g_sm.fsm] > 0 ? cfg.fsm_gpu[g_sm.fsm]
                                          : kSmartGpuPct[g_sm.fsm];
@@ -6973,7 +7049,12 @@ static long gpu_target(void) {
   /* 充电地板同样抬 GPU：只抬 CPU 不抬 GPU，插电打游戏仍会被 GPU 上限 */
   /* GPU 只吃"收紧"项：温控 + 电量阶梯。PSI 是 CPU 排队信号 */
   int d = -(a.th_steps * cfg.ad.th_step) - (cfg.auto_batt ? a.batt_cut : 0);
-  if (cfg.ad.th_high > 0 && a.temp_m >= cfg.ad.th_high * 1000 &&
+  /* Yu: 高温降一档加迟滞：≥TH_HIGH 进入，<TH_LOW 才退出。原来贴着阈值
+     每拍来回跳，每跳一次重写 limit_table。 */
+  static int gpu_hot;
+  if (cfg.ad.th_high > 0 && a.temp_m >= cfg.ad.th_high * 1000) gpu_hot = 1;
+  else if (a.temp_m <= 0 || a.temp_m < cfg.ad.th_low * 1000) gpu_hot = 0;
+  if (cfg.ad.th_high > 0 && gpu_hot &&
       (cfg.th_protect <= 0 || a.temp_m < cfg.th_protect * 1000))
     d -= cfg.ad.th_step;
   if (cfg.th_protect > 0 && a.temp_m >= cfg.th_protect * 1000) d -= cfg.ad.th_step * 2;
@@ -7001,7 +7082,12 @@ static void gpu_patrol(void) {
   long t = gpu_target();
   if (g_gpu.mtk) {
     int cur, fl;
-    if (!mtk_read_row(g_gpu.mtk_layer, &cur, &fl) || cur < gpu_pwr_for(t) || t != g_gpu.active)
+    int want = gpu_pwr_for(t);
+    if (g_gpu.mtk_dirty && want < g_gpu.mtk_orig_ceiling) want = g_gpu.mtk_orig_ceiling;
+    /* Yu: 已接管但表里不是目标（上一拍抬档没写成）也要重写，原来只在
+       "比目标宽松"时才写，抬档失败一次就一直低着。 */
+    if (!mtk_read_row(g_gpu.mtk_layer, &cur, &fl) || cur < want || t != g_gpu.active ||
+        (g_gpu.mtk_dirty && cur != want))
       write_gpu(t);
   } else {
     long got = read_num(g_gpu.max_node);
@@ -8527,6 +8613,7 @@ static int reload_if_changed(uint64_t seen) {
   memcpy(prev_kt_up, cfg.kt_up, sizeof prev_kt_up);
   memcpy(prev_kt_dn, cfg.kt_dn, sizeof prev_kt_dn);
   load_cfg();
+  if (!prev_gov[0] && cfg.governor[0] && access(GOV_JOURNAL, F_OK)) snapshot_governors();
   if (!strcmp(g_state, "normal")) limiter_release_nodes();
   if (prev_ktune != cfg.kernel_tune || prev_strategy != cfg.strategy ||
       prev_kt_hs != cfg.kt_hispeed || prev_kt_cs != cfg.kt_cpuset || memcmp(prev_kt_up, cfg.kt_up, sizeof prev_kt_up) ||
@@ -8942,6 +9029,9 @@ static void leave_screen_off(void) {
   /* cap：下限还原、封顶重算（充电地板重新生效）。 */
   if (cfg.screen_policy == SCREEN_CAP && !strcmp(g_state, "normal")) {
     cpu_min_restore();
+    /* Yu: 熄屏时按深度空闲/无偏移算的封顶不能原样写回；智能模式下
+       smart_tick 亮屏首拍又报"没变"，最低档封顶会一直挂着（1.0~1.4GHz）。 */
+    assign_pct(g_pol, g_npol);
     apply_normal(1);
   }
   /* 熄屏交还的才需要压回；游戏态/keep 态保持原样，交给主循环重新判定。 */
@@ -8951,6 +9041,7 @@ static void leave_screen_off(void) {
     g_app_big = 0;
     g_app_little = 0;
     g_app_gpu = 0;
+    assign_pct(g_pol, g_npol);
     apply_normal(1);
   }
 }
@@ -10340,7 +10431,9 @@ int main(int argc, char **argv) {
   if (access(GOV_JOURNAL, F_OK) == 0) {
     if (restore_governors_core(0) < 0)
       log("WARN 调速器快照未还原，保留到下次启动重试");
-  } else {
+  } else if (cfg.governor[0]) {
+    /* Yu: 不管调速器（CPU_GOVERNOR 为空）就不拍快照，否则交权/停止会把
+       开机时的名字写回去，盖掉系统之后的改动。 */
     snapshot_governors();
   }
 
@@ -10362,6 +10455,10 @@ int main(int argc, char **argv) {
   long missing_since = 0; /* 前台丢失的起始秒，0 = 未丢失 */
   long ad_last = 0;       /* 上一次算实时偏移的时刻，用来量真实的巡检间隔 */
   uint64_t seen = cfg_stamp();
+  /* Yu: 熄屏轻巡检走 continue，不经过下面的 assign_pct；熄屏期间改的配置
+     要记下来，亮屏第一拍补算，否则 CPU 封顶一直停在旧配置算出的值上，
+     直到下一次实时偏移变化才被动重算。 */
+  int cfg_deferred = 0;
   for (; !g_stop;) {
     /* 每轮开头复位：这一轮只要偏移动过，后面几处 apply_normal 就得 force 写 */
     int adapt_changed = 0;
@@ -10379,6 +10476,7 @@ int main(int argc, char **argv) {
     heartbeat();
     int cfg_changed = reload_if_changed(seen);
     seen = cfg_stamp();
+    if (g_screen_off && cfg_changed) cfg_deferred = 1;
     /* 熄屏轻巡检：SCREEN_OFF 下只读一个亮屏信号，不 popen dumpsys */
     if (cfg.screen_policy != SCREEN_KEEP) {
       if (g_screen_off) {
@@ -10432,11 +10530,14 @@ int main(int argc, char **argv) {
         }
         leave_screen_off();
         missing_since = 0;
+        cfg_changed |= cfg_deferred;
+        cfg_deferred = 0;
       }
       /* ACTIVE：先看 sysfs 信号，熄屏后就不必再跑一次 dumpsys window。 */
       int verify = (++g_scr_check >= 60);
       if (verify) g_scr_check = 0;
       if (screen_is_off_now(verify)) {
+        if (cfg_changed) cfg_deferred = 1;
         enter_screen_off();
         missing_since = 0;
         publish_status();
@@ -10512,7 +10613,15 @@ int main(int argc, char **argv) {
     uint64_t cat_stamp0 = g_cat_stamp;
     load_app_categories();
     int cat_prev = g_cat_idx;
-    category_apply(fg);
+    /* Yu: 有专属档位的应用不套分类。原来先套、后面再清，下一拍又套上，
+       cat_changed 每拍都为 1：每拍强刷封顶 + 刷日志 + 双写 GPU。 */
+    {
+      int pm = 0;
+      int pre_mode = fg[0] && mode_lookup(fg, &pm, NULL, NULL, NULL) &&
+                     pm != MODE_KEEP && pm != MODE_SOFF;
+      if (pre_mode) category_clear();
+      else category_apply(fg);
+    }
     int cat_changed = (g_cat_idx != cat_prev) || (g_cat_stamp != cat_stamp0);
     if (cat_changed)
       log("前台: %s → 画像档[%s]", fg[0] ? fg : "-",
@@ -10527,6 +10636,7 @@ int main(int argc, char **argv) {
     /* 配置和偏移都看过之后，统一在这里重算生效封顶。 */
     /* 智能模式：每拍推进一次状态机。档位变了就走和"配置变了"同一条 */
     int smart_changed = 0;
+    g_lrn_ok = !strcmp(g_state, "normal") && !g_app_pct && !g_app_big && !g_app_little;
     if (cfg.strategy == 1 && !game) smart_changed = smart_tick(fg_changed, 0);
     if (smart_changed) cpu_min_refresh();
     /* 统一记录前台变化、状态切换与亮屏心跳。 */
