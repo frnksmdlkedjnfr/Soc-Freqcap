@@ -404,10 +404,78 @@ static int read_file(const char *path, char *buf, size_t len) {
   return 0;
 }
 
-static long read_num(const char *path) {
+/* 节点的原始读数。scaling_max_freq 读回的是所有 freq_qos 请求取 min 后的
+   生效上限，要看"实际封顶"（日志、状态页、和下限比较）用这个。 */
+static long read_num_live(const char *path) {
   char b[64];
   if (read_file(path, b, sizeof b) || !isdigit((unsigned char)b[0])) return -1;
   return strtol(b, NULL, 10);
+}
+
+/* ── 模块自己的 scaling_max_freq 请求（Yu 补丁）─────────────────────────
+ * 写 scaling_max_freq 只改 policy 上那一条用户态 freq_qos 请求；读它返回的
+ * 却是所有请求（ColorOS freq_qos_arbiter 场景帽、温控、touch_boost…）取 min
+ * 后的生效值。拿生效值判断"是不是模块写的"，ColorOS 每几秒换一次场景帽就会
+ * 让模块丢掉所有权（cpu_cap_observe 清零 max_owned），之后巡检只降不升，
+ * 封顶像棘轮一样卡在历史最低档（实测 1.0~1.4GHz，状态机已到重载也抬不上去）。
+ * MTK 内核在 /proc/mtk_freq_qos/freq_req 按 policy 列出每条请求和调用者，
+ * 这里直接取 store_scaling_max_freq 那条：read_num() 对 policyN/scaling_max_freq
+ * 返回这条请求值。节点不存在（非 MTK）或还没人写过时退回原始读数，行为不变。
+ * 抬高自己的请求不可能越过厂商/温控更低的请求——内核始终取 min。 */
+#define MTK_FREQ_REQ "/proc/mtk_freq_qos/freq_req"
+#define UREQ_CPUS 32
+static long g_ureq_val[UREQ_CPUS];  /* 下标 = policy 首 CPU；0 = 没看到 */
+static long g_ureq_at = -100000;
+
+static void ureq_invalidate(void) { g_ureq_at = -100000; }
+
+static void ureq_refresh(void) {
+  long now = mono_ms();
+  if (now - g_ureq_at < 50) return;
+  g_ureq_at = now;
+  memset(g_ureq_val, 0, sizeof g_ureq_val);
+  FILE *f = fopen(MTK_FREQ_REQ, "r");
+  if (!f) return;
+  char line[512];
+  int cpu = -1, inmax = 0;
+  while (fgets(line, sizeof line, f)) {
+    if (strstr(line, "Policy:")) {
+      const char *c = strstr(line, "CPU:");
+      cpu = c ? atoi(c + 4) : -1;
+      inmax = 0;
+      continue;
+    }
+    if (strstr(line, "Max Value")) { inmax = 1; continue; }
+    if (!inmax || cpu < 0 || cpu >= UREQ_CPUS) continue;
+    if (!strstr(line, "store_scaling_max_freq")) continue;
+    char *comma = strchr(line, ',');
+    if (!comma) continue;
+    long v = strtol(comma + 1, NULL, 10);
+    if (v > 0) g_ureq_val[cpu] = v;
+  }
+  fclose(f);
+}
+
+static long read_num(const char *path) {
+  long raw = read_num_live(path);
+  if (raw <= 0) return raw;
+  static const char tail[] = "/scaling_max_freq";
+  size_t l = strlen(path), tl = sizeof tail - 1;
+  if (l <= tl || strcmp(path + l - tl, tail)) return raw;
+  const char *pp = strstr(path, "/policy");
+  if (!pp || !isdigit((unsigned char)pp[7])) return raw;
+  int cpu = atoi(pp + 7);
+  if (cpu < 0 || cpu >= UREQ_CPUS) return raw;
+  ureq_refresh();
+  long v = g_ureq_val[cpu];
+  if (v <= 0) return raw;
+  if (v >= 2147483647L) {  /* 默认请求（S32_MAX）= 不设限：按硬件最高报 */
+    char hp[320];
+    snprintf(hp, sizeof hp, "%.*s/cpuinfo_max_freq", (int)(l - tl), path);
+    long hw = read_num_live(hp);
+    return hw > 0 ? hw : raw;
+  }
+  return v;
 }
 
 /* 配置文件指纹：秒级 mtime 会让"同一秒连写两次"漏重载；带上纳秒 */
@@ -650,6 +718,7 @@ static void core_state_save(void) {
 }
 
 static int write_num(const char *path, long val) {
+  ureq_invalidate();
   int fd = open(path, O_WRONLY);
   if (fd < 0) return -1;
   char b[32];
@@ -7872,7 +7941,7 @@ static void walt_follow_apply(void) {
     {
       char mpath2[256];
       snprintf(mpath2, sizeof mpath2, "%s/scaling_max_freq", g_pol[i].dir);
-      long live = read_num(mpath2);
+      long live = read_num_live(mpath2);
       if (live > 0 && live < cap) cap = live;
     }
     for (int k = 0; k < WALT_FREQ_N; k++) {
@@ -8139,7 +8208,7 @@ static void min_window_guard(void) {
     char mp[256], xp[256];
     snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
     snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
-    long mn = read_num(mp), mx = read_num(xp);
+    long mn = read_num(mp), mx = read_num_live(xp);
     if (mn <= 0 || mx <= 0 || mn < mx) continue;
     long wf = window_floor(&g_pol[i], mx);
     if (wf <= 0) wf = g_pol[i].hw_min;
@@ -9410,7 +9479,7 @@ static void log_heartbeat(void) {
   if (g_npol > 0) {
     char pth[256];
     snprintf(pth, sizeof pth, "%s/scaling_max_freq", g_pol[0].dir);
-    p0max = read_num(pth);
+    p0max = read_num_live(pth);
   }
   char cur[192];
   snprintf(cur, sizeof cur, "screen=%s state=%s fg=%s p0max=%ld",
@@ -9981,7 +10050,7 @@ int main(int argc, char **argv) {
       char path[256];
       long cur;
       snprintf(path, sizeof path, "%s/scaling_max_freq", p[i].dir);
-      cur = read_num(path); /* 失败返回 -1，下面单独判 */
+      cur = read_num_live(path); /* 失败返回 -1，下面单独判 */
       char vbuf[64] = "0";
       if (cur > 0) snprintf(vbuf, sizeof vbuf, "%ld", cur);
       /* cpu_N=硬件最高频，cpucur_N=当前实际封顶。 */
@@ -10153,7 +10222,7 @@ int main(int argc, char **argv) {
       char path[224];
       snprintf(path, sizeof path, "%s/scaling_max_freq", p[i].dir);
       printf("  %-8s hw=%-9ld vendor=%-9ld cur=%-9ld\n", p[i].name, p[i].hw_max,
-             p[i].vendor_max, read_num(path));
+             p[i].vendor_max, read_num_live(path));
     }
     assign_pct(p, n);
     printf("=== 计算封顶 ===\n");
