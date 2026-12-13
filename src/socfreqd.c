@@ -273,7 +273,6 @@ static char g_soff_pkg[PKG_LEN];
 static int g_have_lock;
 static int g_lock_fd = -1;
 
-static void cpu_min_patrol(void);
 static long batt_current_ma_now(void);
 static int vendor_headroom(int *valid, int *soft, int *hard);
 static void cpu_min_refresh(void);
@@ -910,22 +909,6 @@ static int journal_has(const char *file, const char *node) {
   return found;
 }
 
-/* 取 journal 里这个节点记的原始权限；没有返回 -1。 */
-static int journal_mode(const char *file, const char *node) {
-  FILE *f = fopen(file, "r");
-  if (!f) return -1;
-  char line[512], p[512];
-  long v;
-  int m;
-  int ret = -1;
-  while (fgets(line, sizeof line, f)) {
-    /* 和 journal_has 用同一套严格解析：残缺行里的"半个权限"不能被当成 0006 */
-    if (!journal_parse(line, p, sizeof p, &v, &m)) continue;
-    if (!strcmp(p, node)) { ret = m; break; }
-  }
-  fclose(f);
-  return ret;
-}
 
 /* 取 journal 里记的原始值；没记过返回 0。 */
 static int journal_value(const char *file, const char *node, long *out) {
@@ -1363,15 +1346,6 @@ static long snap_freq(const struct policy *p, long want) {
   return best;
 }
 
-/* 逐个目标取"是否命中真实 OPP"。g_snap_miss 是单值全局，
-   一个表达式里连续两次 snap 会互相覆盖，所以边界处一律用这个包装。 */
-static long snap_freq_chk(const struct policy *p, long want, int *ok) {
-  int saved = g_snap_miss;
-  long v = snap_freq(p, want);
-  if (ok) *ok = !g_snap_miss;
-  g_snap_miss = saved;      /* 不把本次结果留给后面的调用者 */
-  return v;
-}
 
 /* M 簇封顶下限：只作用于最低频档（2 簇机的 LITTLE/M 簇）。 */
 static long cap_floor_m_for(const struct policy *p) {
@@ -5835,46 +5809,10 @@ static int g_kt_extra_last = -2;
 #define MTK_BOOST_NODE "/sys/kernel/ged/hal/custom_boost_gpu_freq"
 #define MTK_OPP_V1     "/proc/gpufreq/gpufreq_opp_dump"
 
-static const char *g_boost_nodes[] = {
-    "/sys/class/kgsl/kgsl-3d0/dcvs_boost",
-    "/sys/class/kgsl/kgsl-3d0/touch_wake",
-    "/sys/class/kgsl/kgsl-3d0/force_no_nap",
-    "/sys/module/devfreq_boost/parameters/devfreq_input_boost_duration_ms",
-    "/sys/module/devfreq_boost/parameters/devfreq_wake_boost_duration_ms",
-};
-
 /* 高通 KGSL 空闲计时器：默认 80ms，即停止渲染后 GPU 还要空转 80ms */
 #define KGSL_IDLE_TIMER "/sys/class/kgsl/kgsl-3d0/idle_timer"
 #define KGSL_IDLE_MS   48
 
-/* 历史 GPU 辅助参数；当前不启用。 */
-static void kgsl_pwr_extras(void) {
-  /* 旧路径使用 msm-adreno-tz 调速器。 */
-  static const char *gov_n = "/sys/class/kgsl/kgsl-3d0/devfreq/governor";
-  static const char *gov_bak = SF_DATADIR "/gpu_gov.orig";
-  if (!access(gov_n, F_OK)) {
-    char g[64] = {0};
-    if (!read_file(gov_n, g, sizeof g) && !strstr(g, "msm-adreno-tz")) {
-      /* 第一次改之前把原调速器存下来，交还/暂停时写回去。
-         只写不还会让用户"关了功能也回不到原厂调速器"。 */
-      if (access(gov_bak, F_OK) != 0)     /* 还没存过才存 */
-        write_str(gov_bak, g);
-      write_str(gov_n, "msm-adreno-tz");
-    }
-  }
-  static const char *boost_n = "/sys/class/kgsl/kgsl-3d0/input_boost_freq";
-  if (!access(boost_n, F_OK)) {
-    long cur = read_num(boost_n);
-    if (cur != 0) write_journaled(NODES_JOURNAL, boost_n, 0);   /* 0 0 0 0 的等价写法 */
-  }
-  static const char *num_n = "/sys/class/kgsl/kgsl-3d0/num_pwrlevels";
-  static const char *def_n = "/sys/class/kgsl/kgsl-3d0/def_pwrlevel";
-  long num = read_num(num_n);
-  if (num > 0 && !access(def_n, F_OK)) {
-    long low = num - 1;                     /* kgsl：数字越大频率越低 */
-    if (read_num(def_n) != low) write_journaled(NODES_JOURNAL, def_n, low);
-  }
-}
 
 static void kgsl_idle_trim(void) {
   if (!cfg.gpu_boost_off) return;
@@ -6268,18 +6206,6 @@ static int fg_from_stream(FILE *f, char *out) {
 }
 
 /* 取前台包名。dumpsys 会卡，套 timeout，否则 pclose 一直等。 */
-/* 只取当前焦点包名（mCurrentFocus）。游戏态专用的一次复核：
-   只要焦点不在游戏上、也不是桌面/输入法/浮窗，就认定游戏已退到后台。 */
-static int focus_pkg_now(char *out) {
-  FILE *f = popen("timeout 2 dumpsys window 2>/dev/null | grep -m1 mCurrentFocus", "r");
-  if (!f) return -1;
-  char line[1024];
-  int rc = -1;
-  if (fgets(line, sizeof line, f) && !grab_pkg(line, out)) rc = 0;
-  pclose(f);
-  return rc;
-}
-
 static int foreground_pkg(char *out) {
   FILE *f = popen("timeout 2 dumpsys window 2>/dev/null", "r");
   if (!f) return -1;
@@ -6645,17 +6571,6 @@ static int foreground_pkg_throttled(char *out) {
   return foreground_pkg_throttled_ex(out, 0);
 }
 
-/* 多窗口扫描 TTL：重载或 GPU/CPU 已起来 8s，
-   中等活动 25s，安静 120s。省掉的是"游戏不是顶层包时才用得上"的那次 fork。 */
-static int multi_window_ttl_s(void) {
-  if (!cfg.probe_cadence) return 0;          /* 0 = 每次强制探测（旧行为） */
-  int gpu = gpu_busy_pct();
-  int cpu = g_cpu_overall;
-  if (g_sm.fsm >= SMART_HEAVY) return 8;
-  if ((gpu >= 50) || (cpu >= 50)) return 8;
-  if ((gpu >= 25) || (cpu >= 30)) return 25;
-  return 120;
-}
 
 /* 包名比较：忽略进程后缀（:xxx）。部分游戏的前台窗口报的是 */
 static int pkg_base_eq(const char *a, const char *b) {
@@ -7049,15 +6964,8 @@ static long gpu_target(void) {
   /* 充电地板同样抬 GPU：只抬 CPU 不抬 GPU，插电打游戏仍会被 GPU 上限 */
   /* GPU 只吃"收紧"项：温控 + 电量阶梯。PSI 是 CPU 排队信号 */
   int d = -(a.th_steps * cfg.ad.th_step) - (cfg.auto_batt ? a.batt_cut : 0);
-  /* Yu: 高温降一档加迟滞：≥TH_HIGH 进入，<TH_LOW 才退出。原来贴着阈值
-     每拍来回跳，每跳一次重写 limit_table。 */
-  static int gpu_hot;
-  if (cfg.ad.th_high > 0 && a.temp_m >= cfg.ad.th_high * 1000) gpu_hot = 1;
-  else if (a.temp_m <= 0 || a.temp_m < cfg.ad.th_low * 1000) gpu_hot = 0;
-  if (cfg.ad.th_high > 0 && gpu_hot &&
-      (cfg.th_protect <= 0 || a.temp_m < cfg.th_protect * 1000))
-    d -= cfg.ad.th_step;
-  if (cfg.th_protect > 0 && a.temp_m >= cfg.th_protect * 1000) d -= cfg.ad.th_step * 2;
+  /* Yu: 去掉"最热 zone ≥TH_HIGH 时 GPU 再降一档"和 TH_PROTECT：主动温控在
+     V2.5 已移除，这一截是残留，与 ColorOS 自己的温控重复，且界面不显示。 */
   if (cfg.strategy == 1) d = cfg.auto_batt ? -a.batt_cut : 0;
   /* 应用 GPU 档是用户明确设的，电量阶梯不往下盖它。 */
   if (g_app_gpu > 0) d += a.batt_cut;
@@ -7138,48 +7046,6 @@ static int sup_profile_level(void) {
   return g_sup_level == SUP_MID_LV ? SUP_MID_LV : SUP_OPT;
 }
 
-/* 静置档的帽子按"本簇真实频点"选，不再依赖 960 MHz 一定存在，也不用 2×hw_min 猜。
- *
- *   lo   = max(scaling_min_freq, hw_min)     当前有效下限
- *   mid  = 满足 lo < OPP <= base*85% 的最大频点
- *   idle = 满足 lo < OPP <= mid 且 OPP >= 960MHz 的最小频点
- *
- * 读不到频点表、没有 mid：保持 base 不猜；有 mid 没有 idle：就用 mid。
- * 静置帽不会超过 mid，也不会反向上抬（之前 2×hw_min 在低频机型上会抬到中间档之上）。 */
-static long sup_idle_cap(const struct policy *p, long base) {
-  long lo = p->hw_min > 0 ? p->hw_min : 0;
-  char b[4096], path[224];
-  snprintf(path, sizeof path, "%s/scaling_min_freq", p->dir);
-  long smin = read_num(path);
-  if (smin > lo) lo = smin;
-
-  snprintf(path, sizeof path, "%s/scaling_available_frequencies", p->dir);
-  if (read_file(path, b, sizeof b)) return base;
-
-  long v[96];
-  int n = 0;
-  char *save = NULL;
-  for (char *t = strtok_r(b, " \t\n", &save); t; t = strtok_r(NULL, " \t\n", &save)) {
-    if (!isdigit((unsigned char)*t)) continue;
-    long f = strtol(t, NULL, 10);
-    if (f <= 0) continue;
-    if (n < (int)(sizeof v / sizeof *v)) v[n++] = f;
-  }
-  if (n == 0) return base;
-
-  long ceiling = base > 0 ? base * 85 / 100 : 0;
-  long mid = 0;
-  for (int i = 0; i < n; i++)
-    if (v[i] > lo && ceiling > 0 && v[i] <= ceiling && v[i] > mid) mid = v[i];
-  if (mid <= 0) return base;
-
-  long idle = 0;
-  for (int i = 0; i < n; i++) {
-    if (v[i] <= lo || v[i] > mid || v[i] < 960000) continue;
-    if (idle == 0 || v[i] < idle) idle = v[i];
-  }
-  return idle > 0 ? idle : mid;
-}
 
 static long sup_cap_for(const struct policy *p) {
   if (g_sup_level <= SUP_OPT) return p->cap;
@@ -7209,11 +7075,6 @@ static long user_min_for(const struct policy *p) {
   return want;
 }
 
-/* 模块自己的下限目标：用户设了就用用户的，否则用硬件最低。 */
-static long min_floor_for(const struct policy *p) {
-  long u = user_min_for(p);
-  return u > 0 ? u : p->hw_min;
-}
 
 /* 下限压放（记账）。on=0 时只还原本策略压过的，不动系统后来的改写。 */
 /* ── 下限仲裁层（唯一写 scaling_min_freq 的地方）──
@@ -7222,31 +7083,6 @@ static long min_floor_for(const struct policy *p) {
    仲裁结果再过窗口守护（至少比封顶低 N 档），最后交给 floor_commit() 写。 */
 enum { FLOOR_HW = 0, FLOOR_SUP, FLOOR_FOLLOW, FLOOR_FSM, FLOOR_USER, FLOOR_SRC_N };
 
-static long g_floor_req[MAX_POLICY][FLOOR_SRC_N];
-
-static void floor_req_set(int i, int src, long hz) {
-  if (i < 0 || i >= MAX_POLICY || src < 0 || src >= FLOOR_SRC_N) return;
-  g_floor_req[i][src] = hz > 0 ? hz : 0;
-}
-
-static void floor_req_clear(int i) {
-  if (i < 0 || i >= MAX_POLICY) return;
-  memset(g_floor_req[i], 0, sizeof g_floor_req[i]);
-}
-
-/* 仲裁：取最高优先级的有效请求；再过窗口守护 */
-static long floor_pick(const struct policy *p, int i) {
-  long t = p->hw_min > 0 ? p->hw_min : 0;
-  for (int s = FLOOR_SUP; s < FLOOR_SRC_N; s++)
-    if (g_floor_req[i][s] > t) t = g_floor_req[i][s];
-  /* 实际生效帽可能是分类帽；按 p->cap 仲裁会让下限越过它，形成 min > max */
-  long cap = cap_with_cat(p, p->cap);
-  long wf = window_floor(p, cap);
-  if (wf > 0 && t > wf) t = wf;
-  if (p->hw_min > 0 && t < p->hw_min) t = p->hw_min;
-  if (cap > 0 && t > cap) t = cap;
-  return t;
-}
 
 /* 亮屏常态的 CPU 下限巡检（CPU_MIN_LOCK）。
  *
@@ -7265,22 +7101,10 @@ static int  g_min_pfails[MAX_POLICY];     /* 每簇连续夹回次数，决定�
 static int  g_min_giveup[MAX_POLICY];     /* 1 = 该簇正被平台下限钉住 */
 static long g_min_pinned[MAX_POLICY];     /* 最近一次夹回值（平台下限） */
 static long g_min_logpin[MAX_POLICY];     /* 上次打过日志的钉住值，同值不重复报 */
-static long g_min_log_at[MAX_POLICY];     /* 上次打日志的时间（同一簇 60s 一条） */
 static long g_min_target[MAX_POLICY];
 static long g_min_next[MAX_POLICY];       /* 该簇下次允许重探的时间 */
 static long g_min_pend_at[MAX_POLICY];    /* > now：写完还没复核 */
-static long g_min_pend_val[MAX_POLICY];
-static int  g_min_pend_soft[MAX_POLICY];  /* 1 = 只要"不低于目标"就算成功 */
-static int  g_min_pend_chg[MAX_POLICY];   /* 写入时的充电态，只给日志用 */
-static int  g_min_chg = -1;               /* 上一拍充电态，-1 = 还没读过 */
 
-/* 退避阶梯：封顶 10 分钟，绝不"本启动放弃"。 */
-static long min_backoff_sec(int fails) {
-  static const long step[] = {60, 180, 300, 600};
-  int n = (int)(sizeof step / sizeof step[0]);
-  if (fails <= 1) return step[0];
-  return step[fails >= n ? n - 1 : fails - 1];
-}
 
 /* 清掉所有退避/夹回记忆，下一拍立刻重探（why 只用于日志）。 */
 static void cpu_min_reset_backoff(const char *why) {
@@ -7301,37 +7125,6 @@ static void cpu_min_reset_backoff(const char *why) {
   if (any && why) log("CPU 下限：%s，退避清零重新探底", why);
 }
 
-/* 一簇"达成"：清掉该簇退避；之前被钉过的补一行放开日志。 */
-static void min_note_ok(int i, long cur) {
-  if (g_min_giveup[i] || g_min_pfails[i])
-    log("CPU 下限：%s 已生效（%ld），平台下限放开",
-        g_pol[i].name, cur > 0 ? cur : g_min_target[i]);
-  g_min_pfails[i] = 0;
-  g_min_giveup[i] = 0;
-  g_min_next[i] = 0;
-  g_min_pinned[i] = 0;
-  g_min_logpin[i] = 0;
-  g_min_fails = 0;
-}
-
-/* 一簇"没达成"：记平台下限 + 按簇退避，日志带上充电态便于定位。 */
-static void min_note_clamp(int i, long target, long got, int charging) {
-  int n = ++g_min_pfails[i];
-  long wait = min_backoff_sec(n);
-  long now = mono_sec();
-  g_min_giveup[i] = 1;
-  g_min_pinned[i] = got;
-  g_min_next[i] = now + wait;
-  g_min_fails++;
-  g_min_fail_at = now;
-  /* 同一个钉住值只报一次；平台换档（回读值变了）再报，且同一簇 60s 最多一条 */
-  if (got > 0 && got != g_min_logpin[i] && now - g_min_log_at[i] >= 60) {
-    g_min_logpin[i] = got;
-    g_min_log_at[i] = now;
-    log("CPU 下限：%s 目标 %ld，平台下限夹在 %ld（%s，第 %d 次，%ld 秒后重探）",
-        g_pol[i].name, target, got, charging ? "插电中" : "未插电", n, wait);
-  }
-}
 
 /* 平台帽（max 侧）清零：配置/状态/亮屏/插拔电一变就重探，别把旧帽带过去。 */
 static void cap_vendor_reset(const char *why) {
@@ -7362,7 +7155,6 @@ static void cpu_min_restore_user(void) {
   }
 }
 
-static void floor_commit(int i, long target, int soft, long now);
 
 /* 退出压制，只清标志与还原下限，不动天花板 */
 static void sup_cancel(void) {
@@ -7983,11 +7775,6 @@ static long g_capfloor_log_at = -600;  /* 初值 -600：开机头 10 分钟也�
 /* 厂商 perf/热控每隔几秒把 max 顶回去时，巡检每拍都会写一次 */
 static long g_restore_log_at[MAX_POLICY];
 
-/* 历史限频跟随下限：
-   负载落在 [lo, hi) 用低档百分比，≥ hi 用高档；< lo 回硬件最低。
-   hi_mode 带迟滞（由 cpu_min_patrol 维护），避免在阈值上抖动。 */
-static int g_capmin_hi_mode;
-
 /* 平台帽退避阶梯：5 → 15 → 60 → 180 秒，封顶 3 分钟。 */
 static long vcap_backoff_sec(int fails) {
   static const long step[] = {5, 15, 60, 180};
@@ -8284,31 +8071,6 @@ static void limiter_tick(void) {
   g_lim_sample_at = valid ? now : 0;
 }
 
-/* 兜底：min 顶到 max 时主动让开。
-   这条不依赖封顶写入路径——那条路上有一堆 continue（值没变、平台帽、
-   离线等），任何一个都会让 min==max 永远解不开，表现就是"整簇锁死、
-   厂商压更低也压不动"。 */
-static void min_window_guard(void) {
-  return;   /* V2.0 不写下限，这条兜底一并关闭 */
-  for (int i = 0; i < g_npol; i++) {
-    char mp[256], xp[256];
-    snprintf(mp, sizeof mp, "%s/scaling_min_freq", g_pol[i].dir);
-    snprintf(xp, sizeof xp, "%s/scaling_max_freq", g_pol[i].dir);
-    long mn = read_num(mp), mx = read_num_live(xp);
-    if (mn <= 0 || mx <= 0 || mn < mx) continue;
-    long wf = window_floor(&g_pol[i], mx);
-    if (wf <= 0) wf = g_pol[i].hw_min;
-    if (wf <= 0 || wf >= mx) continue;
-    if (write_journaled(NODES_JOURNAL, mp, wf)) continue;
-    static long glog;
-    long now = mono_sec();
-    if (now - glog >= 300) {
-      glog = now;
-      log("%s 下限 %ld 顶住封顶 %ld，让到 %ld（留下降空间）",
-          g_pol[i].name, mn, mx, wf);
-    }
-  }
-}
 
 /* 固定封顶（strategy != smart）：V2.0 语义——只压高帽。
    厂商设得更低时不抬高、不重探、不碰下限，避免动态封顶那套把 max 钉死。 */
@@ -8525,7 +8287,6 @@ static void caps_patrol(int force) {
     apply_governor(&g_pol[i]);
   }
   walt_follow_apply();
-  min_window_guard();
 }
 
 static void apply_normal(int force) {
@@ -8582,7 +8343,6 @@ static void apply_normal(int force) {
   else if (g_boost_owned) boost_off_restore();
   caps_patrol(changed);
   if (changed) cpu_min_refresh();
-  if (!g_screen_off) cpu_min_patrol();
   big_offline_apply();
   if (changed) {
     snprintf(g_state, sizeof g_state, "normal");
@@ -8723,190 +8483,6 @@ static void unlock_game(void) {
   snprintf(g_state, sizeof g_state, "game");
 }
 
-/* 熄屏专属：把每簇的 scaling_min_freq 压到下限目标（用户最低或硬件最低）。 */
-static void cpu_min_to_floor(void) {
-  /* V2.0 不碰下限；熄屏只降封顶，下限留给系统 */
-  return;
-  int n = 0;
-  for (int i = 0; i < g_npol; i++) {
-    if (g_pol[i].hw_min <= 0) continue;
-    long target = min_floor_for(&g_pol[i]);
-    if (target <= 0) continue;
-    char path[256];
-    snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-    long cur = read_num(path);
-    if (cur <= 0 || cur == target) continue;
-    if (write_journaled(NODES_JOURNAL, path, target)) continue;
-    /* 写下去回读不符：可能是内核把下限锁在更高处，也可能是用户最低 */
-    long got = read_num(path);
-    if (got > 0 && got != target) {
-      log("熄屏：%s 下限目标 %ld，实际 %ld", g_pol[i].name, target, got);
-    } else {
-      n++;
-    }
-  }
-  if (n) log("熄屏：CPU 下限已压到目标（%d 个簇）", n);
-}
-
-/* 唯一的写入口：日志/节流/复核/退避全在这里 */
-static void floor_commit(int i, long target, int soft, long now) {
-  if (target <= 0) return;
-  /* 下限也必须是频点表里的值。百分比算出来的 645936 这种内核会向上吸附到
-     748800，回读不等于目标就被当成"平台钉着"，接着退避 60 秒，静置档的下压
-     就再也写不进去了。这里先向下吸附，写进去的就是真实频点。 */
-  long snapped = snap_freq(&g_pol[i], target);
-  if (snapped > 0) target = snapped;
-  char path[256];
-  snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-  long cur = read_num(path);
-  if (cur <= 0) return;
-  if (cur == target || (soft && cur > target)) {
-    if (g_min_giveup[i] || g_min_pfails[i]) min_note_ok(i, cur);
-    return;
-  }
-  if (g_min_pend_at[i]) return;                      /* 上一写还没复核 */
-  if (g_min_next[i] && now < g_min_next[i]) return;  /* 平台钉着，退避中 */
-  if (write_journaled(NODES_JOURNAL, path, target)) return;
-  g_min_writes++;
-  g_min_last = now;
-  g_min_pend_val[i] = target;
-  g_min_pend_soft[i] = soft;
-  g_min_pend_chg[i] = g_min_chg;
-  g_min_pend_at[i] = now + 1;
-}
-
-static void cpu_min_patrol(void) {
-  /* 下限由系统管理；这里只保留巡检入口兼容旧调用。 */
-}
-static void cpu_min_patrol_legacy(void) {
-  int user_any = 0, fsm_any = 0;
-  for (int i = 0; i < g_npol; i++)
-    if (cfg.min_pct[g_pol[i].tier & 3] > 0) { user_any = 1; break; }
-  if (cfg.strategy == 1) {
-    for (int g = 0; g < 2; g++)
-      if (cfg.fsm_min[g_sm.fsm][g] > 0) { fsm_any = 1; break; }
-    /* FSM_BOUNDS 的下限在 fsm_min_hz 里，不走旧的 FSM_MIN_* 配置；
-       默认 CPU_MIN_LOCK=0 时也要让状态包络下限有机会写入。 */
-    if (!fsm_any && cfg.fsm_bounds)
-      for (int i = 0; i < g_npol; i++)
-        if (g_pol[i].fsm_min_hz > 0) { fsm_any = 1; break; }
-  }
-  /* 这条早退原本是给静置档让路的：那一档自己会调 sup_min_clamp 压下限。
-     静置档删掉之后还留着，就成了"压制期间没人管 scaling_min_freq"：
-     平台把 min 抬到 1152MHz 之后没人降回来，核心被夹在 1152~1363 这窄窗里
-     来回跳，看起来就是锁频空转。现在下限统一由这里管。 */
-  int follow_any = 0;   /* 跟随下限已删除，恒不生效 */
-  static int reverted[MAX_POLICY];
-  if (!cfg.cpu_min_lock && !user_any && !fsm_any && !follow_any) {
-    /* 关掉下限管理后要真的把下限还回去：模块以前写过的 min 会留在 960MHz
-       这类值上，重启后 g_min_target 已经清零，没人再去动它，静置也下不到
-       384MHz。账本里有这条 min = 我们写过的，就还给硬件最低。 */
-    for (int i = 0; i < g_npol; i++) {
-      char path[256];
-      snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-      if (g_min_target[i] > 0) {
-        boost_restore_path(path);
-        g_min_target[i] = 0;
-      }
-      if (reverted[i]) continue;
-      long cur = read_num(path);
-      if (cur <= 0) continue;
-      if (g_pol[i].hw_min > 0 && cur > g_pol[i].hw_min &&
-          journal_has(NODES_JOURNAL, path)) {
-        if (!write_journaled(NODES_JOURNAL, path, g_pol[i].hw_min))
-          reverted[i] = 1;
-      } else {
-        reverted[i] = 1;
-      }
-    }
-    return;
-  }
-  /* 重新开启下限管理：清一次"已还原"标记，下一次还可以再还原 */
-  memset(reverted, 0, sizeof reverted);
-  long now = mono_sec();
-  /* 插拔电是平台下限的主要开关：状态一变就清零重探，别把插电时的
-     夹回次数记到拔电头上（issue #1 里 21:37 那两条就是这么来的）。 */
-  {
-    struct adapt a;
-    adapt_snapshot(&a);
-    int chg = a.charging ? 1 : 0;
-    if (g_min_chg >= 0 && chg != g_min_chg) {
-      cpu_min_reset_backoff(chg ? "插电" : "拔电");
-      cap_vendor_reset(chg ? "插电" : "拔电");
-    }
-    g_min_chg = chg;
-  }
-  /* 先复核上一轮写完的簇：隔一拍再读，写成功但被平台当场夹回、和写成功
-     之后被别的进程覆盖，这两种都会在这里二次定性。 */
-  for (int i = 0; i < g_npol; i++) {
-    if (!g_min_pend_at[i] || now < g_min_pend_at[i]) continue;
-    char path[256];
-    snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-    long got = read_num(path);
-    long target = g_min_pend_val[i];
-    int soft = g_min_pend_soft[i], chg = g_min_pend_chg[i];
-    g_min_pend_at[i] = 0;
-    if (got > 0 && (got == target || (soft && got > target)))
-      min_note_ok(i, got);
-    else
-      min_note_clamp(i, target, got, chg);
-  }
-  if (g_min_last && now - g_min_last < 30) return;
-  for (int i = 0; i < g_npol; i++) {
-    if (g_pol[i].hw_min <= 0) continue;
-    floor_req_clear(i);
-    long user_target = user_min_for(&g_pol[i]);
-    floor_req_set(i, FLOOR_USER, user_target);
-    long cap = cap_with_cat(&g_pol[i], g_pol[i].cap);
-    int grp = (g_pol[i].tier & 3) == 0 ? 0 : 1;
-    long fsm_target = 0;
-    if (cfg.strategy == 1) {
-      if (cfg.fsm_bounds && g_pol[i].fsm_min_hz > 0 && user_target <= 0) {
-        fsm_target = g_pol[i].fsm_min_hz;   /* 下限来自状态包络 */
-      } else {
-        int fm = cfg.fsm_min[g_sm.fsm][grp];
-        fsm_target = fm > 0 ? g_pol[i].hw_max * fm / 100 : 0;
-      }
-    }
-    if (fsm_target > 0) {
-      if (cap > 0 && fsm_target > cap) fsm_target = cap;
-      if (fsm_target < g_pol[i].hw_min) fsm_target = g_pol[i].hw_min;
-      /* 状态下限同样不许贴着封顶：否则这个状态整簇钉死一点、空载也不降 */
-      long wf = window_floor(&g_pol[i], cap);
-      if (wf > 0 && fsm_target > wf) fsm_target = wf;
-    }
-    if (fsm_target <= 0 && user_target <= 0 && !cfg.cpu_min_lock) {
-      if (g_min_target[i] > 0) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/scaling_min_freq", g_pol[i].dir);
-        boost_restore_path(path);
-        g_min_target[i] = 0;
-      }
-      continue;
-    }
-    floor_req_set(i, FLOOR_FSM, fsm_target);
-    floor_req_set(i, FLOOR_FOLLOW, 0);   /* 跟随下限已删除 */
-    /* 仲裁：优先级 + 窗口守护，唯一写入口 */
-    long target = floor_pick(&g_pol[i], i);
-    {
-      long wf = window_floor(&g_pol[i], cap);
-      if (wf > 0 && target > wf) target = wf;
-    }
-    /* 只有“目标比上一轮高”才允许放宽回读；目标下调或首次写入时
-       必须真的写低，否则用户调低最低频后下限会永远停在高位。 */
-    long prev_target = g_min_target[i];
-    int soft = (user_target > 0 || fsm_target > 0) &&
-               prev_target > 0 && target > prev_target;
-    if (target != prev_target) {
-      g_min_target[i] = target;
-      g_min_giveup[i] = 0;
-      g_min_pfails[i] = 0;
-      g_min_next[i] = 0;
-      g_min_pend_at[i] = 0;
-    }
-    floor_commit(i, target, soft, now);
-  }
-}
 
 static void cpu_min_restore(void) {
   for (int i = 0; i < g_npol; i++) {
@@ -8971,7 +8547,6 @@ static void enter_screen_off(void) {
     if (global_cap) {
       /* 交权态/PSI 额度不能带到熄屏；下限只在熄屏压，亮屏还原。 */
       adapt_cancel();
-      cpu_min_to_floor();
     }
     /* 亮屏时 keep 不动分档；熄屏时把可能残留的应用档位收回全局，再做轻巡检。 */
     if (g_app_pct || g_app_big || g_app_little || g_app_gpu) {
@@ -9617,6 +9192,13 @@ static void publish_status(void) {
   const char *cat_name = g_cat_idx >= 0 ? g_cat_names[g_cat_idx] : "-";
   int cat_cpu = g_cat_idx >= 0 ? g_cat_cpu[g_cat_idx][0] : 0;
   int cat_gpu = g_cat_idx >= 0 ? g_cat_gpu[g_cat_idx] : 0;
+  /* Yu: 固定封顶下不算智能模式的 alpha（每拍三次 lrn_alpha_now，读夜间窗口、
+     电池功率、厂商余量等文件，只为了在状态页显示一个用不上的数）。 */
+  int st_alpha = 0, st_conf = 0, st_bkt = 0;
+  if (cfg.strategy == 1) {
+    st_alpha = fsm_alpha_eff();
+    lrn_alpha_now(NULL, &st_conf, &st_bkt);
+  }
   n = ps_append(buf, sizeof buf, n,
              "state=%s\nscreen=%s\nsoff=%d\nsoff_keep=%d\ngame_pkg=%s\nreason=%s\n"
              "fg=%s\nfgsrc=%s\nfgtype=%d\napp_mode=%s\napp_big=%d\napp_little=%d\napp_gpu=%s\n"
@@ -9629,9 +9211,7 @@ static void publish_status(void) {
           g_fg[0] ? g_fg : "-", g_fg_src, fg_type_code(), mode, g_app_big, g_app_little, gmode,
           getpid(), SF_VERSION, ntier,
           g_npol > 0 ? cap_backend_name(g_pol[0].be) : "sysfs",
-          cfg.strategy, g_sm.fsm, g_sm.fsm, fsm_alpha_eff(),
-          ({ int _c = 0; lrn_alpha_now(NULL, &_c, NULL); _c; }),
-          ({ int _b = 0; lrn_alpha_now(NULL, NULL, &_b); _b; }),
+          cfg.strategy, g_sm.fsm, g_sm.fsm, st_alpha, st_conf, st_bkt,
           g_prime_state,
           suppress_on() ? sup_pct() : 0,
           g_tick_n, g_fg_probe_n, g_gmin_writes,
