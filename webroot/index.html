@@ -41,7 +41,7 @@
   --tabbar-h:64px;
   --dur:200ms;
 }
-[data-theme="dark"]{
+:root[data-theme="dark"]{
   --bg:#000; --surface:#1C1C1E; --surface-2:#2C2C2E; --surface-3:#3A3A3C;
   --text:rgba(255,255,255,.92); --text-2:rgba(255,255,255,.66); --text-3:rgba(255,255,255,.46);
   --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.14);
@@ -58,7 +58,7 @@
 [data-trans="off"]{
   --glass-bg:rgba(255,255,255,.96);
 }
-[data-theme="dark"][data-trans="off"]{ --glass-bg:rgba(28,28,30,.97); }
+:root[data-theme="dark"][data-trans="off"]{ --glass-bg:rgba(28,28,30,.97); }
 
 /* ── base ───────────────────────────────────────────────── */
 *,*::before,*::after{ box-sizing:border-box; }
@@ -130,14 +130,14 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
   border:1px solid rgba(255,255,255,.62);
   box-shadow:0 10px 30px rgba(31,41,55,.08), inset 0 1px 0 rgba(255,255,255,.75);
 }
-[data-theme="dark"] body{
+:root[data-theme="dark"] body{
   background-color:#000;
   background-image:
     radial-gradient(900px 620px at 16% 6%, rgba(37,99,235,.38), transparent 62%),
     radial-gradient(720px 520px at 94% 78%, rgba(168,85,247,.30), transparent 62%),
     linear-gradient(180deg, rgba(11,17,32,.92), rgba(0,0,0,0) 42%);
 }
-[data-theme="dark"] .card{
+:root[data-theme="dark"] .card{
   background:rgba(28,28,30,.55);
   border-color:rgba(255,255,255,.10);
   box-shadow:0 12px 32px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.08);
@@ -221,7 +221,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 .seg.fill{ margin-bottom:12px; }
 .seg.mini{ padding:2px; border-radius:10px; }
 .seg.mini button{ height:32px; padding:0 8px; font-size:12px; border-radius:8px; }
-[data-theme="dark"] .seg button.on{ background:var(--surface-3); }
+:root[data-theme="dark"] .seg button.on{ background:var(--surface-3); }
 .row input[type="number"],.row input[type="text"]{ flex:none; }
 #backBtn{ margin-left:-8px; margin-right:-4px; }
 
@@ -243,7 +243,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
   border:1px solid rgba(255,255,255,.62);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.7);
 }
-[data-theme="dark"] .btn.ghost{
+:root[data-theme="dark"] .btn.ghost{
   background:rgba(255,255,255,.08);
   border-color:rgba(255,255,255,.14);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.10);
@@ -300,12 +300,18 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 }
 .meter-foot .fg{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
-/* ── 场景 ───────────────────────────────────────────────── */
-.seg.scene{ background:var(--surface); border-color:var(--line); padding:4px; }
-.seg.scene button{ height:38px; font-size:var(--fs-body); font-weight:600; }
-.seg.scene button.on{
-  background:var(--accent); color:var(--on-accent); box-shadow:none;
-}
+/* ── 场景（六档滑杆） ─────────────────────────────────────── */
+.scene-card{ padding:14px 16px 12px; }
+.scene-head{ display:flex; align-items:baseline; gap:10px; }
+.scene-head b{ font-size:17px; font-weight:600; color:var(--text); }
+.scene-head span{ margin-left:auto; font-size:12px; color:var(--text-2);
+  font-variant-numeric:tabular-nums; text-align:right; }
+/* 拇指 24px：刻度中心从 12px 走到 100%-12px，标签容器左右各缩 12px 对齐 */
+.scene-scale{ position:relative; height:20px; margin:0 12px; font-size:11px; color:var(--text-3); }
+.scene-scale span{ position:absolute; top:0; transform:translateX(-50%);
+  white-space:nowrap; cursor:pointer; padding:2px 0; }
+.scene-scale span.on{ color:var(--accent); font-weight:600; }
+.scene-scale span.off{ opacity:.4; }
 .seghint{ font-size:12px; color:var(--text-2); margin:8px 4px 0; }
 
 /* ── 性能强度卡 ─────────────────────────────────────────── */
@@ -496,8 +502,13 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 /* APK 内嵌：原生顶栏与原生玻璃底栏接管，WebUI 隐藏自己的标题与 tabbar */
 [data-embed="app"] .appbar{ display:none; }
 [data-embed="app"] .tabbar{ display:none; }
-[data-embed="app"] main{ padding-top:10px; padding-bottom:20px; }
-[data-embed="app"][data-theme="light"]{ --bg:#E9EDF3; }
+/* 页面铺到屏幕底，原生玻璃底栏浮在上面；--app-bar 由 App 按底栏实测高度注入
+   （默认 96px），用来给内容、Toast 和底部面板让出位置。 */
+:root[data-embed="app"]{ --app-bar:96px; }
+[data-embed="app"] main{ padding-top:10px; padding-bottom:calc(var(--app-bar) + 20px); }
+:root[data-embed="app"] .toast{ bottom:calc(var(--app-bar) + 16px); }
+:root[data-embed="app"] .sheet{ padding-bottom:calc(20px + var(--app-bar)); }
+:root[data-embed="app"][data-theme="light"]{ --bg:#E9EDF3; }
 [data-embed="app"] #uninstallBtn{ display:none; }
 
 /* hidden 属性优先级（.notice/.empty 有显式 display） */
@@ -526,7 +537,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
   box-shadow:0 10px 30px rgba(31,41,55,.08), inset 0 1px 0 rgba(255,255,255,.75);
   transition:transform 120ms var(--ease);
 }
-[data-theme="dark"] .tile{
+:root[data-theme="dark"] .tile{
   background:rgba(28,28,30,.55);
   border-color:rgba(255,255,255,.10);
   box-shadow:0 12px 32px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.08);
@@ -579,7 +590,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
 .aihint{ font-size:11px; color:var(--text-3); margin-top:2px; }
 .aitrack{ height:6px; border-radius:3px; background:linear-gradient(90deg,#DBEAFE,#FCE7F3); margin-top:8px; overflow:hidden; }
 .aifill{ height:100%; border-radius:3px; background:linear-gradient(90deg,#2563EB,#F472B6); }
-[data-theme="dark"] .aitrack{ background:rgba(255,255,255,.10); }
+:root[data-theme="dark"] .aitrack{ background:rgba(255,255,255,.10); }
 
 /* 未接入的项：置灰 */
 .offrow{ opacity:.55; }
@@ -617,7 +628,7 @@ main{ padding:0 16px calc(var(--tabbar-h) + var(--safe-b) + 32px); }
   --glass-hi:rgba(255,255,255,.85);
   --glass-shadow:0 16px 40px rgba(20,30,50,.12);
 }
-[data-theme="dark"]{
+:root[data-theme="dark"]{
   --accent:#0A84FF; --accent-press:#409CFF; --accent-soft:rgba(10,132,255,.20);
   --bg:#000; --surface:#1C1C1E; --surface-2:#1C1C1E; --surface-3:#2C2C2E;
   --line:rgba(255,255,255,.10); --line-strong:rgba(255,255,255,.18);
@@ -636,7 +647,7 @@ body{
     radial-gradient(720px 520px at 94% 78%, rgba(175,82,222,.06), transparent 62%),
     linear-gradient(180deg, rgba(242,242,247,.96), rgba(242,242,247,0) 42%);
 }
-[data-theme="dark"] body{
+:root[data-theme="dark"] body{
   background-color:#000;
   background-image:
     radial-gradient(900px 620px at 16% 6%, rgba(10,132,255,.22), transparent 62%),
@@ -659,7 +670,7 @@ body{
   border:.5px solid rgba(255,255,255,.75);
   box-shadow:0 1px 2px rgba(0,0,0,.04), 0 12px 28px rgba(20,30,50,.06);
 }
-[data-theme="dark"] .card,[data-theme="dark"] .tile{
+:root[data-theme="dark"] .card,:root[data-theme="dark"] .tile{
   background:rgba(28,28,30,.84);
   border-color:rgba(255,255,255,.08);
   box-shadow:0 1px 2px rgba(0,0,0,.5), 0 16px 36px rgba(0,0,0,.35);
@@ -684,16 +695,10 @@ body{
 .seg button{ border-radius:8px; height:32px; }
 .seg button.on{ background:var(--surface); color:var(--text);
   box-shadow:0 1px 3px rgba(0,0,0,.12), 0 0 0 .5px rgba(0,0,0,.04); }
-[data-theme="dark"] .seg{ background:rgba(118,118,128,.24); }
-[data-theme="dark"] .seg button.on{ background:#636366; }
+:root[data-theme="dark"] .seg{ background:rgba(118,118,128,.24); }
+:root[data-theme="dark"] .seg button.on{ background:#636366; }
 .seg.mini{ border-radius:9px; padding:2px; }
 .seg.mini button{ border-radius:7px; }
-.seg.scene{ background:rgba(118,118,128,.12); border:0; padding:2px; }
-.seg.scene button{ height:38px; }
-.seg.scene button.on{ background:var(--surface); color:var(--text);
-  box-shadow:0 1px 3px rgba(0,0,0,.12), 0 0 0 .5px rgba(0,0,0,.04); }
-[data-theme="dark"] .seg.scene{ background:rgba(118,118,128,.24); }
-[data-theme="dark"] .seg.scene button.on{ background:#636366; color:#fff; }
 
 #pauseBtn:disabled{ opacity:.45; }
 #pauseBtn{ height:44px; border-radius:999px; padding:0 var(--cap-pad,26px);
@@ -729,11 +734,11 @@ body{
 
 
 html{ color-scheme:light; }
-[data-theme="dark"]{ color-scheme:dark; }
+:root[data-theme="dark"]{ color-scheme:dark; }
 @media (prefers-contrast:more){
   :root{ --line:rgba(60,60,67,.24); --line-strong:rgba(60,60,67,.34);
          --text-2:rgba(0,0,0,.76); --text-3:rgba(0,0,0,.66); }
-  [data-theme="dark"]{ --line:rgba(255,255,255,.26); --line-strong:rgba(255,255,255,.34);
+  :root[data-theme="dark"]{ --line:rgba(255,255,255,.26); --line-strong:rgba(255,255,255,.34);
          --text-2:rgba(255,255,255,.80); --text-3:rgba(255,255,255,.68); }
 }
 
@@ -834,12 +839,15 @@ window.addEventListener('error', function (e) {
     </div>
 
     <div class="secttl">使用场景</div>
-    <div class="seg scene" id="sceneSeg" role="tablist" aria-label="使用场景">
-      <button type="button" data-scene="sav" role="tab">省电</button>
-      <button type="button" data-scene="bal" role="tab">均衡</button>
-      <button type="button" data-scene="custom" role="tab" disabled>自定义</button>
+    <div class="card scene-card" id="sceneCard">
+      <div class="scene-head"><b id="sceneName">—</b><span id="scenePv"></span></div>
+      <input class="slider" type="range" id="sceneSlider" min="0" max="5" step="1" value="3"
+             aria-label="使用场景">
+      <div class="scene-scale" id="sceneScale">
+        <span data-i="0" style="left:0%">极限省电</span><span data-i="1" style="left:20%">省电</span><span data-i="2" style="left:40%">均衡</span><span data-i="3" style="left:60%">流畅</span><span data-i="4" style="left:80%">无限制</span><span data-i="5" style="left:100%">自定义</span>
+      </div>
     </div>
-    <p class="seghint" id="sceneHint">省电 / 均衡是作者预设，改动任意上限后自动变自定义</p>
+    <p class="seghint" id="sceneHint">拖到任一档即生效，只改 CPU/GPU 上限</p>
 
     <div class="secttl">当前策略</div>
     <div class="card list" id="policyList"></div>
@@ -1401,6 +1409,7 @@ function openSheet(title, bodyNode, actions) {
   box.setAttribute('aria-labelledby', 'sfSheetTitle');
   box.style.cssText = 'width:100%;background:var(--surface,#fff);border-radius:34px 34px 0 0;corner-shape:squircle;' +
     'padding:10px 16px 14px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;overflow:auto';
+  if (IS_APP) box.style.paddingBottom = 'calc(14px + var(--app-bar, 96px))';
   function fit() {
     var view = sheetViewport();
     mask.style.top = view.top + 'px';
@@ -1640,50 +1649,136 @@ function presetNum(mode, key) {
   return v == null || v === '' ? null : num(v, null);
 }
 
+/* 使用场景六档：前五档是预设（api.sh preset_apply 的 mode），最后一档自定义。
+   流畅 = 原来的"均衡"（adapt/*.conf 的 preset_bal_* / default_*）。 */
+var SCENES = [
+  { id: 'xsav', name: '极限省电', str: 30 },
+  { id: 'sav', name: '省电', str: 30 },
+  { id: 'mid', name: '均衡', str: 45 },
+  { id: 'bal', name: '流畅', str: 60 },
+  { id: 'max', name: '无限制', str: 100 },
+  { id: 'custom', name: '自定义', str: 60 }
+];
+var sceneDragging = false;
+
+function sceneIdx(id) {
+  for (var i = 0; i < SCENES.length; i++) if (SCENES[i].id === id) return i;
+  return SCENES.length - 1;
+}
+
+/* 没有适配预设的芯片：极限省电 / 省电按当前值等比下压，无限制写 100%，均衡 / 流畅不可用 */
+var SCENE_NOPRESET = { xsav: 0.62, sav: 0.78 };
+function sceneAvail(id) {
+  if (id === 'custom' || store.preset.none !== '1') return true;
+  return id === 'max' || SCENE_NOPRESET[id] != null;
+}
+
+function scenePct(mode, key) {
+  if (mode === 'max') return 100;
+  return presetNum(mode, key);
+}
+
 function sceneOf() {
   var c = store.conf || {};
   if (c.STRATEGY === 'smart') return 'custom';
   var keys = SCENE_KEYS.map(function (p) { return ['CPU_PCT_' + p[0], p[1]]; }).concat([['GPU_PCT','gpu']]);
   function matches(mode) {
-    var comparable = keys.filter(function (p) { return presetNum(mode, p[1]) != null; });
+    var comparable = keys.filter(function (p) {
+      return scenePct(mode, p[1]) != null && (mode !== 'max' || (c[p[0]] != null && c[p[0]] !== ''));
+    });
     return comparable.length > 0 && comparable.every(function (p) {
-      return c[p[0]] != null && c[p[0]] !== '' && Number(c[p[0]]) === presetNum(mode, p[1]);
+      return c[p[0]] != null && c[p[0]] !== '' && Number(c[p[0]]) === scenePct(mode, p[1]);
     });
   }
-  if (matches('sav')) return 'sav';
-  if (matches('bal')) return 'bal';
+  for (var i = 0; i < SCENES.length - 1; i++) {
+    if (sceneAvail(SCENES[i].id) && matches(SCENES[i].id)) return SCENES[i].id;
+  }
   return 'custom';
+}
+
+/* 档位预览：各簇按百分比 × 硬件最高频估算（守护会再吸附到频点，故标"约"） */
+function scenePreview(id) {
+  var c = store.conf || {};
+  var hz = clusterHzMap(store.status || {});
+  var defs = [['BIG', '超大', 'big'], ['MID2', '大', 'mid2'], ['MID', '中', 'mid'], ['LITTLE', '小', 'little']];
+  function pctFor(key, confKey, dflt) {
+    if (id === 'custom') return num(c[confKey], dflt);
+    if (store.preset.none === '1' && SCENE_NOPRESET[id] != null)
+      return Math.max(1, Math.round(num(c[confKey], dflt) * SCENE_NOPRESET[id]));
+    var v = scenePct(id, key);
+    return v == null ? num(c[confKey], dflt) : v;
+  }
+  var parts = [];
+  defs.forEach(function (d) {
+    var max = hz['CPU_PCT_' + d[0]];
+    if (!max) return;
+    parts.push(d[1] + ' ' + (max * pctFor(d[2], 'CPU_PCT_' + d[0], 60) / 100 / 1e6).toFixed(2));
+  });
+  var gpu = 'GPU ' + pctFor('gpu', 'GPU_PCT', 100) + '%';
+  return parts.length ? '约 ' + parts.join(' · ') + ' GHz · ' + gpu : gpu;
+}
+
+function paintSceneLabel(i) {
+  var sc = SCENES[i] || SCENES[SCENES.length - 1];
+  $('#sceneName').textContent = sc.name;
+  $('#scenePv').textContent = sc.id === 'max' ? '不封顶 · GPU 100%' : scenePreview(sc.id);
+  $$('#sceneScale span').forEach(function (s) {
+    var k = Number(s.getAttribute('data-i'));
+    s.classList.toggle('on', k === i);
+    s.classList.toggle('off', !sceneAvail(SCENES[k].id));
+  });
+  var inp = $('#sceneSlider');
+  inp.style.setProperty('--p', (i / (SCENES.length - 1) * 100) + '%');
 }
 
 function renderScene() {
   if (!store.conf || !Object.keys(store.conf).length) return;
+  if (sceneDragging) return;   // 拖动中不被 2 秒一次的刷新拽回去
   var cur = sceneOf();
-  $$('#sceneSeg button').forEach(function (b) {
-    var on = b.getAttribute('data-scene') === cur;
-    b.classList.toggle('on', on);
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-    b.disabled = b.getAttribute('data-scene') === 'custom' ||
-      (store.preset.none === '1' && b.getAttribute('data-scene') === 'bal');
-  });
+  var i = sceneIdx(cur);
+  var inp = $('#sceneSlider');
+  inp.value = i;
+  inp.setAttribute('aria-valuetext', SCENES[i].name);
+  paintSceneLabel(i);
   var hint = $('#sceneHint');
-  if (store.preset.none === '1') hint.textContent = '这台芯片没有适配预设，点省电按当前值等比下压';
-  else if (cur === 'custom') hint.textContent = '当前为自定义，点省电或均衡会覆盖各簇上限';
-  else hint.textContent = '省电 / 均衡是作者预设；改动任意上限后自动变自定义';
+  if (store.preset.none === '1') hint.textContent = '这台芯片没有适配预设：极限省电 / 省电按当前值等比下压，均衡、流畅不可用';
+  else if (cur === 'custom') hint.textContent = '当前为自定义；拖到任一档会覆盖各簇上限';
+  else if (cur === 'max') hint.textContent = '全局不封顶；应用分类档（视频/社交/阅读）仍按各自上限生效';
+  else hint.textContent = '拖到任一档即生效，只改 CPU/GPU 上限；拖到"自定义"逐簇调节';
 }
 
 function applyScene(scene) {
-  if (scene !== 'sav' && scene !== 'bal') return;
-  var message = scene === 'sav' ? '已切到省电' : '已切到均衡';
+  var i = sceneIdx(scene);
+  if (scene === 'custom' || SCENES[i].id !== scene) return;
+  var message = '已切到' + SCENES[i].name;
   function applied() { strDragging = false; }
+  if (!sceneAvail(scene)) { toast('本机没有' + SCENES[i].name + '预设', { bad: true }); return; }
   if (store.preset.none !== '1') return runConfigAction(['preset_apply', scene], message, applied);
-  if (scene === 'bal') { toast('本机没有均衡预设', { bad: true }); return; }
-  var args = ['conf_set_many', 'STRATEGY=cap', 'PERF_STRENGTH=30'];
+  var args = ['conf_set_many', 'STRATEGY=cap', 'PERF_STRENGTH=0'];
   SCENE_KEYS.forEach(function (p) {
     var k = 'CPU_PCT_' + p[0];
-    args.push(k + '=' + Math.max(1, Math.round(num(store.conf[k], 60) * 0.78)));
+    args.push(k + '=' + (scene === 'max' ? 100 : Math.max(1, Math.round(num(store.conf[k], 60) * SCENE_NOPRESET[scene]))));
   });
-  args.push('GPU_PCT=' + Math.max(1, Math.round(num(store.conf.GPU_PCT, 100) * 0.85)));
+  args.push('GPU_PCT=' + (scene === 'max' ? 100 :
+    Math.max(1, Math.round(num(store.conf.GPU_PCT, 100) * (scene === 'xsav' ? 0.72 : 0.85)))));
   return runConfigAction(args, message, applied);
+}
+
+/* 滑杆松手：预设档直接套用；自定义档不改值，进性能策略页逐簇调 */
+function commitScene(i) {
+  sceneDragging = false;
+  var sc = SCENES[i];
+  var cur = sceneOf();
+  if (!sc || sc.id === cur) { renderScene(); return; }
+  if (sc.id === 'custom') {
+    renderScene();
+    toast('自定义：在性能策略里逐簇调节');
+    go('perf');
+    return;
+  }
+  if (!sceneAvail(sc.id)) { toast('本机没有' + sc.name + '预设', { bad: true }); renderScene(); return; }
+  var r = applyScene(sc.id);
+  if (r && r.then) r.then(renderScene, renderScene); else renderScene();
 }
 
 /* ── 强度滑杆 ───────────────────────────────────────────── */
@@ -1710,8 +1805,7 @@ function strengthPct(s, key) {
    两处（滑杆 input / 整页渲染）共用这一份，避免各写一套阈值导致标签打架。 */
 function strengthTag() {
   if (!strDragging && !savedStrength()) {
-    var sc = sceneOf();
-    return sc === 'sav' ? '省电' : sc === 'bal' ? '均衡' : '自定义';
+    return SCENES[sceneIdx(sceneOf())].name;
   }
   return strVal <= 40 ? '省电' : strVal >= 85 ? '性能' : '均衡';
 }
@@ -1720,7 +1814,7 @@ function renderStrength() {
   if (!store.conf || !Object.keys(store.conf).length) return;
   var inp = $('#strSlider');
   if (inp === __noopEl) return;
-  if (!strDragging) strVal = savedStrength() || (sceneOf() === 'sav' ? 30 : 60);
+  if (!strDragging) strVal = savedStrength() || SCENES[sceneIdx(sceneOf())].str;
   inp.disabled = store.conf.STRATEGY === 'smart';
   inp.value = strVal;
   inp.style.setProperty('--p', ((strVal - 30) / 70 * 100) + '%');
@@ -3581,14 +3675,24 @@ function bindEvents() {
     });
   });
 
-  $$('#sceneSeg button').forEach(function (b) {
-    b.addEventListener('click', function () {
-      if (b.disabled) return;
-      var scene = b.getAttribute('data-scene');
-      if (scene === 'custom') return;
-      applyScene(scene);
+  (function () {
+    var inp = $('#sceneSlider');
+    inp.addEventListener('input', function () {
+      sceneDragging = true;
+      var i = Number(inp.value);
+      inp.setAttribute('aria-valuetext', SCENES[i].name);
+      paintSceneLabel(i);
     });
-  });
+    inp.addEventListener('change', function () { commitScene(Number(inp.value)); });
+    $$('#sceneScale span').forEach(function (s) {
+      s.addEventListener('click', function () {
+        var i = Number(s.getAttribute('data-i'));
+        inp.value = i;
+        paintSceneLabel(i);
+        commitScene(i);
+      });
+    });
+  })();
 
   function backToFunc() {
     go('tune', { replace: true });
@@ -3764,7 +3868,7 @@ function seedDemo() {
     cpu_0: '2035200', cpu_2: '2900000', cpu_4: '3200000', cpu_6: '4396000',
     cpucap_0: '1322880', cpucap_2: '1885000', cpucap_4: '2080000', cpucap_6: '2857400',
     cpupct_0: '65', cpupct_2: '65', cpupct_4: '65', cpupct_6: '65',
-    cpukey_0: 'little', cpukey_2: 'mid', cpukey_4: 'mid2', cpukey_6: 'big'
+    cpukey_0: 'CPU_PCT_LITTLE', cpukey_2: 'CPU_PCT_MID', cpukey_4: 'CPU_PCT_MID2', cpukey_6: 'CPU_PCT_BIG'
   };
   store.preset = {
     none: '0', soc: 'sm8850',

@@ -709,13 +709,30 @@ _preset_val() {
   sed -n "s/^$1=//p" "$PRESET_FILE" 2>/dev/null | head -n 1 | tr -d ' \r\t'
 }
 
-# 某档（sav/bal）的 CPU/GPU 百分比；文件没写就回退到 default_*。
+# 某档的 CPU/GPU 百分比。五档：xsav 极限省电 / sav 省电 / mid 均衡 /
+# bal 流畅（原"均衡"，即 default_*）/ max 无限制（100%）。
+# 文件没写 sav/bal 就回退到 default_*；没写 xsav/mid 就由 sav、bal 推出来：
+# xsav = sav×78%，mid = (sav+bal)/2。
+_preset_num() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; printf '%s' "$1"; }
 _preset_cap() {
+  case "$1" in
+    max) printf '100'; return 0 ;;
+  esac
   _v=$(_preset_val "preset_${1}_${2}")
   if [ -z "$_v" ]; then
-    case "$2" in
-      gpu) _v=$(_preset_val default_gpu_pct) ;;
-      *)   _v=$(_preset_val "default_cpu_pct_$2") ;;
+    case "$1" in
+      xsav)
+        _s=$(_preset_num "$(_preset_cap sav "$2")") || return 0
+        _v=$((_s * 78 / 100)); [ "$_v" -ge 1 ] || _v=1 ;;
+      mid)
+        _s=$(_preset_num "$(_preset_cap sav "$2")") || return 0
+        _b=$(_preset_num "$(_preset_cap bal "$2")") || return 0
+        _v=$(((_s + _b) / 2)) ;;
+      *)
+        case "$2" in
+          gpu) _v=$(_preset_val default_gpu_pct) ;;
+          *)   _v=$(_preset_val "default_cpu_pct_$2") ;;
+        esac ;;
     esac
   fi
   printf '%s' "$_v"
@@ -729,8 +746,8 @@ preset_get() {
   _title=$(sed -n 's/^# *//p' "$PRESET_FILE" | head -n 1)
   printf 'none=0\nsoc=%s\nname=%s\ntitle=%s\n' \
     "${PRESET_SOC:-未知}" "$(basename "$PRESET_FILE" .conf)" "$_title"
-  # 两档分别输出：sav_* / bal_*。旧调用方读的 big/mid/… 仍保留，
-  for _mode in sav bal; do
+  # 每档分别输出：xsav_* / sav_* / mid_* / bal_* / max_*。旧调用方读的 big/mid/… 仍保留，
+  for _mode in xsav sav mid bal max; do
     for _pk in big mid2 mid little gpu; do
       _v=$(_preset_cap "$_mode" "$_pk")
       case "$_v" in ''|*[!0-9]*) continue ;; esac
@@ -754,10 +771,10 @@ preset_get() {
   done
 }
 
-# preset_apply [sav|bal]：默认均衡；写 CPU/GPU + 四条策略。
+# preset_apply [xsav|sav|mid|bal|max]：默认 bal（流畅）；只写 CPU/GPU 上限。
 preset_apply() {
   _mode=${1:-bal}
-  case "$_mode" in sav|bal) ;; *) die "BAD_MODE" ;; esac
+  case "$_mode" in xsav|sav|mid|bal|max) ;; *) die "BAD_MODE" ;; esac
   _preset_match || die "NO_PRESET"
   _args=
   _add() { [ -n "$2" ] && _args="$_args $1=$2"; }
@@ -766,17 +783,10 @@ preset_apply() {
   _add CPU_PCT_MID      "$(_preset_cap "$_mode" mid)"
   _add CPU_PCT_LITTLE   "$(_preset_cap "$_mode" little)"
   _add GPU_PCT          "$(_preset_cap "$_mode" gpu)"
-  _add TH_HIGH          "$(_preset_val default_th_high)"
-  _add TH_LOW           "$(_preset_val default_th_low)"
-  _add PSI_GAIN         "$(_preset_val default_psi_gain)"
-  _add CPU_FLOOR_M      "$(_preset_val default_cpu_floor_m)"
-  # 预设只写 CPU/GPU 上限与仍保留的策略键，不再打开动态封顶。
-  _add TH_CAP           0
-  _add PSI_ADAPT        0
-  _add CHG_UNCAP        1
-  _add CHG_PCT          100
+  # Yu: 场景只换上限。原来还会写 PSI_ADAPT=0（关掉卡顿借档）、CHG_UNCAP=1、
+  # TH_*、PSI_GAIN、CPU_FLOOR_M，点一下场景就把用户别处的设置悄悄改掉。
   _add STRATEGY         cap
-  if [ "$_mode" = sav ]; then _add PERF_STRENGTH 30; else _add PERF_STRENGTH 60; fi
+  _add PERF_STRENGTH    0
   [ -n "$_args" ] || die "NO_VALUES"
   # shellcheck disable=SC2086
   cmd_conf_set_many $_args

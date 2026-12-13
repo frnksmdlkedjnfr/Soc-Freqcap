@@ -153,7 +153,10 @@ class MainActivity : ComponentActivity() {
                     web?.evaluateJavascript("window.__sfTab && window.__sfTab('$tab')", null)
                 },
                 onAction = ::handle,
-                onDismissDialog = ::dismissDialog
+                onDismissDialog = ::dismissDialog,
+                onTabBarHeight = { h ->
+                    if (h != tabBarDp) { tabBarDp = h; pushTabBarInset() }
+                }
             )
         }
         onBackPressedDispatcher.addCallback(this) { closeOrNavigateBack() }
@@ -238,7 +241,7 @@ class MainActivity : ComponentActivity() {
             textZoom = 100
         }
         w.setBackgroundColor(AndroidColor.parseColor("#F7F7F9"))
-        w.webViewClient = AssetClient(this)
+        w.webViewClient = AssetClient(this) { pushTabBarInset() }
         w.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                 android.util.Log.i("SocWebUI", m.message() + " @" + m.lineNumber())
@@ -373,6 +376,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /* 页面铺满到屏幕底、底栏浮在上面：把底栏实测高度（dp = CSS px）交给页面，
+       页面用它给内容、Toast、底部面板留出位置。页面每次加载完也重发一次。 */
+    private var tabBarDp = 96f
+
+    private fun pushTabBarInset() {
+        val v = String.format(java.util.Locale.US, "%.1f", tabBarDp)
+        web?.evaluateJavascript(
+            "document.documentElement.style.setProperty('--app-bar','${v}px')", null
+        )
+    }
+
     override fun onDestroy() {
         web?.removeJavascriptInterface("SOC_APP_NATIVE")
         web?.destroy()
@@ -392,7 +406,8 @@ private fun AppScreen(
     selectedTab: String,
     onSelectTab: (String) -> Unit,
     onAction: (Action) -> Unit,
-    onDismissDialog: () -> Unit
+    onDismissDialog: () -> Unit,
+    onTabBarHeight: (Float) -> Unit = {}
 ) {
     val backdrop = rememberLayerBackdrop()
     // Measure the native header including its status-bar inset. The WebView must not scroll under it.
@@ -400,17 +415,17 @@ private fun AppScreen(
     var topBarHeight by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(86.dp)
     }
-    val tabBarSpace = 96.dp
     Box(Modifier.fillMaxSize().background(Miuix.bg(dark).copy(alpha = if (dark) 0.42f else 0.35f))) {
         // 采样层只放静态背景：WebView 每帧变化，放进来会让 layer 每帧重录、玻璃闪烁。
         Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
             DecorativeBackground(dark)
         }
-        // 内容层不参与采样；上下留出原生顶栏与底栏的位置
+        // 内容层不参与采样；只让出顶栏。底部不再留一条背景色遮罩挡住文字：
+        // 页面铺到屏幕底，底栏浮在上面，页面按底栏高度自己留白（见 pushTabBarInset）。
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(top = topBarHeight, bottom = tabBarSpace)
+                .padding(top = topBarHeight)
         ) {
             if (webView != null) {
                 AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
@@ -427,7 +442,9 @@ private fun AppScreen(
             dark = dark,
             selected = selectedTab,
             onSelect = onSelectTab,
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .onSizeChanged { onTabBarHeight(with(density) { it.height.toDp() }.value) }
         )
         if (state.overlay) Overlay(state, dark, backdrop, onAction)
         if (state.sheet) MenuSheet(dark, backdrop, onAction)

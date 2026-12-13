@@ -18,7 +18,15 @@ import java.io.IOException
  * 现代 WebView 对 file:// 的 XHR/模块加载限制也越来越多。用假 https 源，
  * 页面看到的是正常同源环境，行为与管理器里的 WebUI 一致。
  */
-class AssetClient(private val ctx: Context) : WebViewClient() {
+class AssetClient(
+    private val ctx: Context,
+    private val onLoaded: () -> Unit = {}
+) : WebViewClient() {
+
+    override fun onPageFinished(view: WebView, url: String?) {
+        super.onPageFinished(view, url)
+        onLoaded()
+    }
 
     companion object {
         const val ORIGIN = "https://appassets.local"

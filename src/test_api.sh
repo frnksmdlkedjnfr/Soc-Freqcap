@@ -1445,7 +1445,8 @@ ok "$(P preset_get | sed -n 's/^none=//p')" "0" "命中 SoC 时 none=0"
 ok "$(P preset_get | sed -n 's/^big=//p')" "80" "preset_get 带出 BIG"
 ok "$(P preset_get | grep -c '^mid=67$')" "1" "preset_get 带出 MID"
 ok "$(P preset_get | sed -n 's/^title=//p')" "天玑 9400 测试预设" "preset_get 带出标题"
-ok "$(P preset_apply | head -1)" "OK 13" "preset_apply 同批保存适配值、策略和性能强度"
+ok "$(P preset_apply | head -1)" "OK 6" "preset_apply 只写上限、策略和性能强度"
+ok "$(grep '^PSI_ADAPT=' socfreq.conf | head -1)" "$(grep '^PSI_ADAPT=' "$MOD/socfreq.conf" | head -1)" "preset_apply 不再改 PSI_ADAPT"
 ok "$(grep '^CPU_PCT_BIG=' socfreq.conf)" "CPU_PCT_BIG=80" "预设 BIG 已落盘"
 ok "$(grep '^CPU_PCT_MID=' socfreq.conf)" "CPU_PCT_MID=67" "预设 MID 已落盘"
 ok "$(grep '^GPU_PCT=' socfreq.conf)" "GPU_PCT=35" "预设 GPU 已落盘"
@@ -1477,6 +1478,15 @@ ok "$(P preset_apply sav >/dev/null; grep '^CPU_PCT_BIG=' socfreq.conf)" \
    "CPU_PCT_BIG=46" "preset_apply sav 写省电档"
 ok "$(P preset_apply bal >/dev/null; grep '^CPU_PCT_BIG=' socfreq.conf)" \
    "CPU_PCT_BIG=60" "preset_apply bal 写均衡档"
+ok "$(P preset_get | sed -n 's/^xsav_big=//p')" "35" "未写极限省电时按省电×78% 推出"
+ok "$(P preset_get | sed -n 's/^mid_little=//p')" "86" "未写均衡时取省电与流畅的中点"
+ok "$(P preset_get | sed -n 's/^max_gpu=//p')" "100" "无限制档 = 100%"
+ok "$(P preset_apply xsav >/dev/null; grep '^CPU_PCT_BIG=' socfreq.conf)" \
+   "CPU_PCT_BIG=35" "preset_apply xsav 写极限省电档"
+ok "$(P preset_apply mid >/dev/null; grep '^GPU_PCT=' socfreq.conf)" \
+   "GPU_PCT=28" "preset_apply mid 写均衡档"
+ok "$(P preset_apply max >/dev/null; grep '^CPU_PCT_LITTLE=' socfreq.conf)" \
+   "CPU_PCT_LITTLE=100" "preset_apply max 写无限制档"
 reject preset_apply pwn
 rm -rf "$TMP/adapt" "$TMP/stub2"
 
